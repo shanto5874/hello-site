@@ -1,5 +1,5 @@
 from flask import Flask, request, render_template_string, redirect, abort, Response
-from werkzeug.security import generate_password_hash
+from werkzeug.security import generate_password_hash, check_password_hash
 import os
 import psycopg2
 
@@ -98,6 +98,36 @@ DETAIL = """
   <p><b>HSC year:</b> {{ s[3] }}</p>
   <p><b>Phone:</b> {{ s[4] }}</p>
   <p><b>Facebook:</b> <a href="{{ s[5] }}" target="_blank">Open profile</a></p>
+  <p><a href="/edit/{{ s[0] }}">Edit profile / Add photo</a></p>
+</body>
+</html>
+"""
+
+EDIT = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Edit profile</title>
+</head>
+<body style="font-family: sans-serif; max-width: 600px; margin: auto; padding: 16px;">
+  <a href="/senior/{{ s[0] }}">&larr; Back</a>
+  <h2>Edit profile</h2>
+  {% if error %}<p style="color: red;">{{ error }}</p>{% endif %}
+  <form method="post" enctype="multipart/form-data">
+    <p><input name="name" value="{{ s[1] }}" placeholder="Your name" required style="width: 100%; padding: 8px;"></p>
+    <p><input name="hsc" type="number" value="{{ s[3] }}" placeholder="HSC year" required style="width: 100%; padding: 8px;"></p>
+    <p><input name="uni" value="{{ s[2] }}" placeholder="University / Medical" required style="width: 100%; padding: 8px;"></p>
+    <p><input name="phone" value="{{ s[4] }}" placeholder="Phone number" required style="width: 100%; padding: 8px;"></p>
+    <p><input name="fb" value="{{ s[5] }}" placeholder="Facebook profile link" required style="width: 100%; padding: 8px;"></p>
+    <p>
+      <label>New photo (JPG, PNG, WEBP — max 2 MB, optional):</label><br>
+      <input name="photo" type="file" accept="image/jpeg,image/png,image/webp" style="margin-top: 6px;">
+    </p>
+    <p><input name="pin" type="password" placeholder="Enter your Secret PIN" required style="width: 100%; padding: 8px;"></p>
+    <button style="padding: 10px;">Save changes</button>
+  </form>
 </body>
 </html>
 """
@@ -181,6 +211,80 @@ def senior(sid):
     if not row:
         abort(404)
     return render_template_string(DETAIL, s=row)
+
+@app.route("/edit/<int:sid>", methods=["GET", "POST"])
+def edit(sid):
+    conn = db()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, uni, hsc, phone, fb, pin_hash FROM seniors WHERE id = %s",
+                (sid,)
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        abort(404)
+
+    if request.method == "GET":
+        return render_template_string(EDIT, s=row, error=None)
+
+    f = request.form
+    if not check_password_hash(row[6], f.get("pin", "")):
+        return render_template_string(EDIT, s=row, error="Wrong Secret PIN")
+
+    fb = f.get("fb", "").strip()
+    if not (fb.startswith("https://") or fb.startswith("http://")):
+        return render_template_string(EDIT, s=row, error="Facebook link must start with https://")
+
+    try:
+        hsc = int(f.get("hsc", ""))
+    except ValueError:
+        return render_template_string(EDIT, s=row, error="HSC year must be a number")
+
+    file = request.files.get("photo")
+    update_photo = False
+    photo_mime = None
+    photo_data = None
+
+    if file and file.filename:
+        raw = file.read()
+        if len(raw) > 2 * 1024 * 1024:
+            return render_template_string(EDIT, s=row, error="Photo must be 2 MB or smaller")
+        mime = (file.mimetype or "").lower()
+        if mime not in ALLOWED_MIMES:
+            return render_template_string(EDIT, s=row, error="Only JPG, PNG, or WEBP photos are allowed")
+        update_photo = True
+        photo_mime = mime
+        photo_data = psycopg2.Binary(raw)
+
+    conn = db()
+    try:
+        with conn, conn.cursor() as cur:
+            if update_photo:
+                cur.execute(
+                    """
+                    UPDATE seniors
+                    SET name=%s, uni=%s, hsc=%s, phone=%s, fb=%s, photo_mime=%s, photo_data=%s
+                    WHERE id=%s
+                    """,
+                    (f.get("name", "").strip(), f.get("uni", "").strip(), hsc,
+                     f.get("phone", "").strip(), fb, photo_mime, photo_data, sid),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE seniors
+                    SET name=%s, uni=%s, hsc=%s, phone=%s, fb=%s
+                    WHERE id=%s
+                    """,
+                    (f.get("name", "").strip(), f.get("uni", "").strip(), hsc,
+                     f.get("phone", "").strip(), fb, sid),
+                )
+    finally:
+        conn.close()
+    return redirect(f"/senior/{sid}")
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
