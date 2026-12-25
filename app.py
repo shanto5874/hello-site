@@ -47,6 +47,7 @@ TOP = """<!doctype html>
 <title>Our Seniors</title>
 <meta name="theme-color" content="#0d9488">
 <link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.png">
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
 *{box-sizing:border-box}
