@@ -1,9 +1,16 @@
-from flask import Flask, request, render_template_string, redirect, abort
+from flask import Flask, request, render_template_string, redirect, abort, Response
 from werkzeug.security import generate_password_hash
 import os
 import psycopg2
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # সর্বোচ্চ 2 MB ছবি
+
+ALLOWED_MIMES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
 
 def db():
     return psycopg2.connect(os.environ["DATABASE_URL"])
@@ -21,11 +28,12 @@ def setup():
                     phone TEXT NOT NULL,
                     fb TEXT NOT NULL,
                     pin_hash TEXT NOT NULL,
-                    photo TEXT
+                    photo_mime TEXT,
+                    photo_data BYTEA
                 )
             """)
-            # পুরোনো টেবিলে photo কলাম না থাকলে যোগ করবে
-            cur.execute("ALTER TABLE seniors ADD COLUMN IF NOT EXISTS photo TEXT")
+            cur.execute("ALTER TABLE seniors ADD COLUMN IF NOT EXISTS photo_mime TEXT")
+            cur.execute("ALTER TABLE seniors ADD COLUMN IF NOT EXISTS photo_data BYTEA")
     finally:
         conn.close()
 
@@ -52,7 +60,7 @@ HOME = """
     <a href="/senior/{{ s[0] }}" style="text-decoration: none; color: black;">
       <div style="border: 1px solid #ccc; padding: 10px; margin: 8px 0; display: flex; align-items: center; gap: 12px;">
         {% if s[3] %}
-          <img src="{{ s[3] }}" alt="{{ s[1] }}" style="width: 56px; height: 56px; object-fit: cover; border-radius: 50%;">
+          <img src="/photo/{{ s[0] }}" alt="{{ s[1] }}" style="width: 56px; height: 56px; object-fit: cover; border-radius: 50%;">
         {% else %}
           <div style="width: 56px; height: 56px; border-radius: 50%; background: #e0e0e0; display: flex; align-items: center; justify-content: center; font-weight: bold;">
             {{ s[1][0] }}
@@ -82,7 +90,7 @@ DETAIL = """
   <a href="/">&larr; Back</a>
   <div style="margin-top: 16px;">
     {% if s[6] %}
-      <img src="{{ s[6] }}" alt="{{ s[1] }}" style="width: 120px; height: 120px; object-fit: cover; border-radius: 50%; border: 2px solid #ccc;">
+      <img src="/photo/{{ s[0] }}" alt="{{ s[1] }}" style="width: 120px; height: 120px; object-fit: cover; border-radius: 50%; border: 2px solid #ccc;">
     {% endif %}
   </div>
   <h2>{{ s[1] }}</h2>
@@ -106,13 +114,16 @@ REGISTER = """
   <a href="/">&larr; Back</a>
   <h2>Add yourself</h2>
   {% if error %}<p style="color: red;">{{ error }}</p>{% endif %}
-  <form method="post">
+  <form method="post" enctype="multipart/form-data">
     <p><input name="name" placeholder="Your name" required style="width: 100%; padding: 8px;"></p>
     <p><input name="hsc" type="number" placeholder="HSC year" required style="width: 100%; padding: 8px;"></p>
     <p><input name="uni" placeholder="University / Medical" required style="width: 100%; padding: 8px;"></p>
     <p><input name="phone" placeholder="Phone number" required style="width: 100%; padding: 8px;"></p>
     <p><input name="fb" placeholder="Facebook profile link (https://...)" required style="width: 100%; padding: 8px;"></p>
-    <p><input name="photo" placeholder="Photo link (optional, https://...)" style="width: 100%; padding: 8px;"></p>
+    <p>
+      <label>Your photo (JPG, PNG, WEBP — max 2 MB, optional):</label><br>
+      <input name="photo" type="file" accept="image/jpeg,image/png,image/webp" style="margin-top: 6px;">
+    </p>
     <p><input name="pin" type="password" placeholder="Secret PIN (to edit later)" required minlength="4" style="width: 100%; padding: 8px;"></p>
     <p><label><input type="checkbox" name="ok" required> I agree to show my number and Facebook link on this site.</label></p>
     <button style="padding: 10px;">Submit</button>
@@ -130,17 +141,30 @@ def home():
             if q:
                 like = "%" + q + "%"
                 cur.execute(
-                    "SELECT id, name, uni, photo FROM seniors WHERE uni ILIKE %s OR name ILIKE %s",
+                    "SELECT id, name, uni, (photo_data IS NOT NULL) FROM seniors WHERE uni ILIKE %s OR name ILIKE %s",
                     (like, like)
                 )
                 heading = "Results"
             else:
-                cur.execute("SELECT id, name, uni, photo FROM seniors ORDER BY random() LIMIT 4")
+                cur.execute("SELECT id, name, uni, (photo_data IS NOT NULL) FROM seniors ORDER BY random() LIMIT 4")
                 heading = "Some of our seniors"
             rows = cur.fetchall()
     finally:
         conn.close()
     return render_template_string(HOME, seniors=rows, q=q, heading=heading)
+
+@app.route("/photo/<int:sid>")
+def photo(sid):
+    conn = db()
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT photo_mime, photo_data FROM seniors WHERE id = %s", (sid,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row or not row[1]:
+        abort(404)
+    return Response(bytes(row[1]), mimetype=row[0] or "image/jpeg")
 
 @app.route("/senior/<int:sid>")
 def senior(sid):
@@ -148,7 +172,7 @@ def senior(sid):
     try:
         with conn, conn.cursor() as cur:
             cur.execute(
-                "SELECT id, name, uni, hsc, phone, fb, photo FROM seniors WHERE id = %s",
+                "SELECT id, name, uni, hsc, phone, fb, (photo_data IS NOT NULL) FROM seniors WHERE id = %s",
                 (sid,)
             )
             row = cur.fetchone()
@@ -162,28 +186,57 @@ def senior(sid):
 def register():
     if request.method == "GET":
         return render_template_string(REGISTER, error=None)
+
     f = request.form
     fb = f.get("fb", "").strip()
     if not (fb.startswith("https://") or fb.startswith("http://")):
         return render_template_string(REGISTER, error="Facebook link must start with https://")
-    photo = f.get("photo", "").strip()
-    if photo and not (photo.startswith("https://") or photo.startswith("http://")):
-        return render_template_string(REGISTER, error="Photo link must start with https://")
+
     try:
         hsc = int(f.get("hsc", ""))
     except ValueError:
         return render_template_string(REGISTER, error="HSC year must be a number")
+
+    file = request.files.get("photo")
+    photo_mime = None
+    photo_data = None
+
+    if file and file.filename:
+        raw = file.read()
+        if len(raw) > 2 * 1024 * 1024:
+            return render_template_string(REGISTER, error="Photo must be 2 MB or smaller")
+        mime = (file.mimetype or "").lower()
+        if mime not in ALLOWED_MIMES:
+            return render_template_string(REGISTER, error="Only JPG, PNG, or WEBP photos are allowed")
+        photo_mime = mime
+        photo_data = psycopg2.Binary(raw)
+
     conn = db()
     try:
         with conn, conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO seniors (name, uni, hsc, phone, fb, pin_hash, photo) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                (f.get("name", "").strip(), f.get("uni", "").strip(), hsc, f.get("phone", "").strip(), fb,
-                 generate_password_hash(f.get("pin", "")), photo or None),
+                """
+                INSERT INTO seniors (name, uni, hsc, phone, fb, pin_hash, photo_mime, photo_data)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    f.get("name", "").strip(),
+                    f.get("uni", "").strip(),
+                    hsc,
+                    f.get("phone", "").strip(),
+                    fb,
+                    generate_password_hash(f.get("pin", "")),
+                    photo_mime,
+                    photo_data,
+                ),
             )
     finally:
         conn.close()
     return redirect("/")
+
+@app.errorhandler(413)
+def too_large(e):
+    return render_template_string(REGISTER, error="Photo must be 2 MB or smaller"), 413
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
