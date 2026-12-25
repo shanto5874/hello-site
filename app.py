@@ -1,6 +1,7 @@
 from datetime import date
 from flask import Flask, request, render_template_string, redirect, abort, Response, send_from_directory, session
 from werkzeug.security import generate_password_hash, check_password_hash
+import hmac
 import os
 import psycopg2
 
@@ -8,7 +9,8 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # Max 2 MB photo
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
 
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin1234")  # Change this via env var!
+# Replace the default below with the admin password you share, or set ADMIN_PASSWORD in hosting env
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "2408051shanto")
 MAX_BIO_WORDS = 100
 
 ALLOWED_MIMES = {
@@ -84,6 +86,7 @@ BASE_HEAD = """
   }
   .wrap { max-width: 900px; margin: 0 auto; }
   .glass {
+    position: relative;
     background: var(--card);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
@@ -100,6 +103,56 @@ BASE_HEAD = """
     gap: 14px;
     margin-bottom: 18px;
   }
+  .hero-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .menu-wrap {
+    position: relative;
+  }
+  .dots-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
+    border: 1px solid #cbd5e1;
+    background: #fff;
+    color: var(--text);
+    font-size: 22px;
+    font-weight: 800;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .dots-btn:hover { border-color: var(--accent); background: #f8fafc; }
+  .menu-dropdown {
+    display: none;
+    position: absolute;
+    right: 0;
+    top: 52px;
+    min-width: 215px;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    box-shadow: 0 18px 36px rgba(2, 6, 23, 0.22);
+    padding: 6px;
+    z-index: 40;
+  }
+  .menu-dropdown.open { display: block; }
+  .menu-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 11px 14px;
+    border-radius: 12px;
+    text-decoration: none;
+    color: var(--text);
+    font-size: 14.5px;
+    font-weight: 600;
+  }
+  .menu-item:hover { background: #f1f5f9; color: #0f766e; }
   .badge {
     display: inline-flex;
     align-items: center;
@@ -387,6 +440,20 @@ BASE_HEAD = """
       }
     });
   }
+
+  document.addEventListener("click", function (e) {
+    const menus = document.querySelectorAll(".menu-dropdown.open");
+    menus.forEach(function (menu) {
+      if (!menu.parentElement.contains(e.target)) {
+        menu.classList.remove("open");
+      }
+    });
+  });
+
+  function toggleMenu(id) {
+    const menu = document.getElementById(id);
+    if (menu) menu.classList.toggle("open");
+  }
 </script>
 """
 
@@ -408,21 +475,15 @@ HOME = """
           <h1 style="margin-top: 10px;">Our Seniors</h1>
           <p class="subtitle">Connect with verified seniors for university, medical, and admission guidance</p>
         </div>
-        <a href="/register" class="btn btn-warm">Become a Mentor</a>
-      </div>
-
-      <div class="stats-bar">
-        <div class="stat-box">
-          <div class="stat-num">{{ stats.approved }}</div>
-          <div class="stat-label">Verified Mentors</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num">{{ stats.batches }}</div>
-          <div class="stat-label">HSC Batches</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num">{{ stats.pending }}</div>
-          <div class="stat-label">Pending Review</div>
+        <div class="hero-right">
+          <a href="/register" class="btn btn-warm">Become a Mentor</a>
+          <div class="menu-wrap">
+            <button type="button" class="dots-btn" aria-label="More options" onclick="toggleMenu('homeMenu')">&#8942;</button>
+            <div id="homeMenu" class="menu-dropdown">
+              <a href="/admin" class="menu-item">Sign in for Admin</a>
+              <a href="/author" class="menu-item">Author</a>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -479,6 +540,31 @@ HOME = """
       });
     })();
   </script>
+</body>
+</html>
+"""
+
+AUTHOR = """
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Author — Our Seniors</title>
+  """ + BASE_HEAD + """
+</head>
+<body>
+  <div class="wrap" style="max-width:620px;">
+    <div class="glass">
+      <a href="/" class="btn btn-ghost" style="margin-bottom: 16px;">&larr; Back</a>
+      <span class="badge">Author</span>
+      <h2 style="margin-top: 10px; font-size: 28px;">Md. Shanto Islam</h2>
+      <p class="subtitle">Creator &amp; Maintainer of Bhurungamari Mentor Network (Our Seniors)</p>
+      <div class="bio-box">
+        Undergraduate engineering student at RUET, originally from Bhurungamari. Built this free directory to help junior students connect with verified seniors for university and medical admission guidance.
+      </div>
+    </div>
+  </div>
 </body>
 </html>
 """
@@ -632,19 +718,19 @@ ADMIN_LOGIN = """
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Admin Login — Our Seniors</title>
+  <title>Sign in for Admin — Our Seniors</title>
   """ + BASE_HEAD + """
 </head>
 <body>
   <div class="wrap" style="max-width:440px;">
     <div class="glass">
       <a href="/" class="btn btn-ghost" style="margin-bottom: 16px;">&larr; Home</a>
-      <h2>Admin Panel</h2>
-      <p class="subtitle">Enter admin password to manage mentor requests and daily visits</p>
+      <h2>Sign in for Admin</h2>
+      <p class="subtitle">Enter your admin password to start the admin dashboard</p>
       {% if error %}<div class="error">{{ error }}</div>{% endif %}
       <form method="post" style="margin-top:14px;">
         <p><input name="password" type="password" placeholder="Admin Password" required class="field"></p>
-        <button class="btn btn-primary" type="submit" style="width:100%;">Login</button>
+        <button class="btn btn-primary" type="submit" style="width:100%;">Sign In</button>
       </form>
     </div>
   </div>
@@ -808,6 +894,10 @@ ADMIN_PANEL = """
 def bg_img():
     return send_from_directory(".", "bg.jpg")
 
+@app.route("/author")
+def author():
+    return render_template_string(AUTHOR)
+
 @app.route("/")
 def home():
     q = request.args.get("q", "").strip()
@@ -851,22 +941,10 @@ def home():
                 )
                 heading = "All Mentors"
             rows = cur.fetchall()
-
-            cur.execute("SELECT COUNT(*) FROM seniors WHERE status = 'approved'")
-            approved_count = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM seniors WHERE status = 'pending'")
-            pending_count = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(DISTINCT hsc) FROM seniors WHERE status = 'approved'")
-            batches_count = cur.fetchone()[0]
     finally:
         conn.close()
 
-    stats = {
-        "approved": approved_count,
-        "pending": pending_count,
-        "batches": batches_count,
-    }
-    return render_template_string(HOME, seniors=rows, q=q, heading=heading, stats=stats)
+    return render_template_string(HOME, seniors=rows, q=q, heading=heading)
 
 @app.route("/photo/<int:sid>")
 def photo(sid):
@@ -1042,7 +1120,8 @@ def register():
 def admin():
     if not session.get("is_admin"):
         if request.method == "POST":
-            if request.form.get("password", "") == ADMIN_PASSWORD:
+            entered = request.form.get("password", "")
+            if ADMIN_PASSWORD != "PUT_YOUR_ADMIN_PASSWORD_HERE" and hmac.compare_digest(entered, ADMIN_PASSWORD):
                 session["is_admin"] = True
                 return redirect("/admin")
             return render_template_string(ADMIN_LOGIN, error="Wrong admin password")
