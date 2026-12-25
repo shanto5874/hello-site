@@ -1,3 +1,4 @@
+from datetime import date
 from flask import Flask, request, render_template_string, redirect, abort, Response, send_from_directory, session
 from werkzeug.security import generate_password_hash, check_password_hash
 import os
@@ -45,6 +46,12 @@ def setup():
             cur.execute("ALTER TABLE seniors ADD COLUMN IF NOT EXISTS photo_data BYTEA")
             cur.execute("ALTER TABLE seniors ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'approved'")
             cur.execute("ALTER TABLE seniors ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT ''")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS daily_visits (
+                    visit_date DATE PRIMARY KEY,
+                    views INT NOT NULL DEFAULT 0
+                )
+            """)
     finally:
         conn.close()
 
@@ -276,6 +283,22 @@ BASE_HEAD = """
     padding-bottom: 8px;
     border-bottom: 1px solid #e2e8f0;
   }
+  .visit-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 12px;
+    background: #fff;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid #e2e8f0;
+  }
+  .visit-table th, .visit-table td {
+    padding: 10px 14px;
+    text-align: left;
+    border-bottom: 1px solid #e2e8f0;
+    font-size: 14px;
+  }
+  .visit-table tr:last-child td { border-bottom: 0; }
   .avatar, .avatar-fallback {
     width: 62px;
     height: 62px;
@@ -617,7 +640,7 @@ ADMIN_LOGIN = """
     <div class="glass">
       <a href="/" class="btn btn-ghost" style="margin-bottom: 16px;">&larr; Home</a>
       <h2>Admin Panel</h2>
-      <p class="subtitle">Enter admin password to manage mentor requests</p>
+      <p class="subtitle">Enter admin password to manage mentor requests and daily visits</p>
       {% if error %}<div class="error">{{ error }}</div>{% endif %}
       <form method="post" style="margin-top:14px;">
         <p><input name="password" type="password" placeholder="Admin Password" required class="field"></p>
@@ -644,14 +667,59 @@ ADMIN_PANEL = """
       <div class="hero">
         <div>
           <span class="badge">Admin Dashboard</span>
-          <h2 style="margin-top: 8px;">Mentor Management</h2>
-          <p class="subtitle">Approve pending requests or permanently remove any mentor</p>
+          <h2 style="margin-top: 8px;">Mentor Management &amp; Visits</h2>
+          <p class="subtitle">Approve requests, remove mentors, and check daily site visitors</p>
         </div>
         <div style="display:flex; gap:8px;">
           <a href="/" class="btn btn-ghost btn-sm">View Site</a>
           <a href="/admin/logout" class="btn btn-danger btn-sm">Logout</a>
         </div>
       </div>
+
+      <div class="stats-bar">
+        <div class="stat-box">
+          <div class="stat-num">{{ today_views }}</div>
+          <div class="stat-label">Today's Visits</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-num">{{ total_views }}</div>
+          <div class="stat-label">Total Visits</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-num">{{ pending|length }}</div>
+          <div class="stat-label">Pending Requests</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-num">{{ approved|length }}</div>
+          <div class="stat-label">Approved Mentors</div>
+        </div>
+      </div>
+
+      <div class="section-head">
+        <h3>Daily Visits (Last 7 Days)</h3>
+        <span class="pill">Admin Only</span>
+      </div>
+
+      <table class="visit-table">
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Visits</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for v in recent_visits %}
+            <tr>
+              <td>{{ v[0] }}</td>
+              <td><b>{{ v[1] }}</b></td>
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="2" class="subtitle">No visits recorded yet.</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
 
       <div class="section-head">
         <h3>Pending Mentor Requests</h3>
@@ -743,9 +811,22 @@ def bg_img():
 @app.route("/")
 def home():
     q = request.args.get("q", "").strip()
+    today = date.today()
     conn = db()
     try:
         with conn, conn.cursor() as cur:
+            if session.get("counted_today") != str(today):
+                cur.execute(
+                    """
+                    INSERT INTO daily_visits (visit_date, views)
+                    VALUES (%s, 1)
+                    ON CONFLICT (visit_date)
+                    DO UPDATE SET views = daily_visits.views + 1
+                    """,
+                    (today,)
+                )
+                session["counted_today"] = str(today)
+
             if q:
                 like = "%" + q + "%"
                 cur.execute(
@@ -967,6 +1048,7 @@ def admin():
             return render_template_string(ADMIN_LOGIN, error="Wrong admin password")
         return render_template_string(ADMIN_LOGIN, error=None)
 
+    today = date.today()
     conn = db()
     try:
         with conn, conn.cursor() as cur:
@@ -988,9 +1070,26 @@ def admin():
                 """
             )
             approved = cur.fetchall()
+
+            cur.execute("SELECT views FROM daily_visits WHERE visit_date = %s", (today,))
+            today_row = cur.fetchone()
+            today_views = today_row[0] if today_row else 0
+
+            cur.execute("SELECT COALESCE(SUM(views), 0) FROM daily_visits")
+            total_views = cur.fetchone()[0]
+
+            cur.execute("SELECT visit_date, views FROM daily_visits ORDER BY visit_date DESC LIMIT 7")
+            recent_visits = cur.fetchall()
     finally:
         conn.close()
-    return render_template_string(ADMIN_PANEL, pending=pending, approved=approved)
+    return render_template_string(
+        ADMIN_PANEL,
+        pending=pending,
+        approved=approved,
+        today_views=today_views,
+        total_views=total_views,
+        recent_visits=recent_visits,
+    )
 
 @app.route("/admin/approve/<int:sid>", methods=["POST"])
 def admin_approve(sid):
