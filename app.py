@@ -25,6 +25,15 @@ def db():
 def count_words(text: str) -> int:
     return len((text or "").strip().split())
 
+def is_admin() -> bool:
+    return bool(session.get("is_admin"))
+
+def safe_fb_url(url: str) -> str:
+    url = (url or "").strip()
+    if url.startswith(("https://", "http://")):
+        return url
+    return ""
+
 def setup():
     conn = db()
     try:
@@ -71,7 +80,7 @@ BASE_HEAD = """
     --border: rgba(255, 255, 255, 0.55);
     --accent: #0d9488;
   }
-  * { box-sizing: border-box; }
+  *, *::before, *::after { box-sizing: border-box; }
   body {
     margin: 0;
     min-height: 100vh;
@@ -558,7 +567,8 @@ AUTHOR = """
     <div class="glass">
       <a href="/" class="btn btn-ghost" style="margin-bottom: 16px;">&larr; Back</a>
       <span class="badge">Author</span>
-      <h2 style="margin-top: 10px; font-size: 28px;">Md. Shanto Islam</h2>
+      <h2 style="margin-top: 10px; font-size: 28px;">Md. Shakil Babu</h2>
+      <p class="subtitle" style="margin-top: 4px; font-weight: 600;">Nickname: Shanto Islam</p>
       <p class="subtitle">Creator &amp; Maintainer of Bhurungamari Mentor Network (Our Seniors)</p>
       <div class="bio-box">
         Undergraduate engineering student at RUET, originally from Bhurungamari. Built this free directory to help junior students connect with verified seniors for university and medical admission guidance.
@@ -913,7 +923,7 @@ def home():
                     ON CONFLICT (visit_date)
                     DO UPDATE SET views = daily_visits.views + 1
                     """,
-                    (today,)
+                    (today,),
                 )
                 session["counted_today"] = str(today)
 
@@ -927,7 +937,7 @@ def home():
                       AND (uni ILIKE %s OR name ILIKE %s OR COALESCE(bio, '') ILIKE %s OR CAST(hsc AS TEXT) ILIKE %s)
                     ORDER BY id DESC
                     """,
-                    (like, like, like, like)
+                    (like, like, like, like),
                 )
                 heading = "Search Results"
             else:
@@ -937,200 +947,217 @@ def home():
                     FROM seniors
                     WHERE status = 'approved'
                     ORDER BY id DESC
-                    """
+                    """,
                 )
-                heading = "All Mentors"
-            rows = cur.fetchall()
+                heading = "Verified Mentors"
+            seniors = cur.fetchall()
     finally:
         conn.close()
 
-    return render_template_string(HOME, seniors=rows, q=q, heading=heading)
+    return render_template_string(HOME, seniors=seniors, q=q, heading=heading)
 
-@app.route("/photo/<int:sid>")
-def photo(sid):
+@app.route("/photo/<int:senior_id>")
+def photo(senior_id: int):
     conn = db()
     try:
-        with conn, conn.cursor() as cur:
-            cur.execute("SELECT photo_mime, photo_data, status FROM seniors WHERE id = %s", (sid,))
-            row = cur.fetchone()
-    finally:
-        conn.close()
-    if not row or not row[1]:
-        abort(404)
-    if row[2] != "approved" and not session.get("is_admin"):
-        abort(403)
-    return Response(bytes(row[1]), mimetype=row[0] or "image/jpeg")
-
-@app.route("/senior/<int:sid>")
-def senior(sid):
-    conn = db()
-    try:
-        with conn, conn.cursor() as cur:
+        with conn.cursor() as cur:
             cur.execute(
-                """
-                SELECT id, name, uni, hsc, phone, fb, (photo_data IS NOT NULL), COALESCE(bio, '')
-                FROM seniors
-                WHERE id = %s AND status = 'approved'
-                """,
-                (sid,)
+                "SELECT photo_mime, photo_data, status FROM seniors WHERE id = %s",
+                (senior_id,),
             )
             row = cur.fetchone()
     finally:
         conn.close()
-    if not row:
+
+    if not row or not row[0] or not row[1]:
+        abort(404)
+    mime, data, status = row
+    if status != "approved" and not is_admin():
+        abort(404)
+    return Response(bytes(data), mimetype=mime)
+
+@app.route("/senior/<int:senior_id>")
+def senior_detail(senior_id: int):
+    conn = db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, name, uni, hsc, phone, fb, (photo_data IS NOT NULL), COALESCE(bio, ''), status
+                FROM seniors
+                WHERE id = %s
+                """,
+                (senior_id,),
+            )
+            row = cur.fetchone()
+    finally:
+        conn.close()
+
+    if not row or (row[8] != "approved" and not is_admin()):
         abort(404)
     return render_template_string(DETAIL, s=row)
 
-@app.route("/edit/<int:sid>", methods=["GET", "POST"])
-def edit(sid):
+@app.route("/edit/<int:senior_id>", methods=["GET", "POST"])
+def edit_senior(senior_id: int):
     conn = db()
     try:
-        with conn, conn.cursor() as cur:
+        with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, name, uni, hsc, phone, fb, pin_hash, COALESCE(bio, '') FROM seniors WHERE id = %s AND status = 'approved'",
-                (sid,)
+                """
+                SELECT id, name, uni, hsc, phone, fb, (photo_data IS NOT NULL), COALESCE(bio, ''), pin_hash
+                FROM seniors
+                WHERE id = %s
+                """,
+                (senior_id,),
             )
             row = cur.fetchone()
-    finally:
-        conn.close()
-    if not row:
-        abort(404)
+        if not row:
+            abort(404)
 
-    if request.method == "GET":
-        return render_template_string(EDIT, s=row, error=None)
-
-    f = request.form
-    if not check_password_hash(row[6], f.get("pin", "")):
-        return render_template_string(EDIT, s=row, error="Wrong Secret PIN")
-
-    fb = f.get("fb", "").strip()
-    if not (fb.startswith("https://") or fb.startswith("http://")):
-        return render_template_string(EDIT, s=row, error="Facebook link must start with https://")
-
-    try:
-        hsc = int(f.get("hsc", ""))
-    except ValueError:
-        return render_template_string(EDIT, s=row, error="HSC year must be a number")
-
-    bio = f.get("bio", "").strip()
-    if count_words(bio) > MAX_BIO_WORDS:
-        return render_template_string(EDIT, s=row, error=f"Bio must be {MAX_BIO_WORDS} words or fewer")
-
-    file = request.files.get("photo")
-    update_photo = False
-    photo_mime = None
-    photo_data = None
-
-    if file and file.filename:
-        raw = file.read()
-        if len(raw) > 2 * 1024 * 1024:
-            return render_template_string(EDIT, s=row, error="Photo must be 2 MB or smaller")
-        mime = (file.mimetype or "").lower()
-        if mime not in ALLOWED_MIMES:
-            return render_template_string(EDIT, s=row, error="Only JPG, PNG, or WEBP photos are allowed")
-        update_photo = True
-        photo_mime = mime
-        photo_data = psycopg2.Binary(raw)
-
-    conn = db()
-    try:
-        with conn, conn.cursor() as cur:
-            if update_photo:
-                cur.execute(
-                    """
-                    UPDATE seniors
-                    SET name=%s, uni=%s, hsc=%s, phone=%s, fb=%s, bio=%s, photo_mime=%s, photo_data=%s
-                    WHERE id=%s
-                    """,
-                    (f.get("name", "").strip(), f.get("uni", "").strip(), hsc,
-                     f.get("phone", "").strip(), fb, bio, photo_mime, photo_data, sid),
-                )
+        error = None
+        if request.method == "POST":
+            pin = request.form.get("pin", "")
+            if not check_password_hash(row[8], pin):
+                error = "Invalid Secret PIN."
             else:
-                cur.execute(
-                    """
-                    UPDATE seniors
-                    SET name=%s, uni=%s, hsc=%s, phone=%s, fb=%s, bio=%s
-                    WHERE id=%s
-                    """,
-                    (f.get("name", "").strip(), f.get("uni", "").strip(), hsc,
-                     f.get("phone", "").strip(), fb, bio, sid),
-                )
+                name = request.form.get("name", "").strip()
+                uni = request.form.get("uni", "").strip()
+                phone = request.form.get("phone", "").strip()
+                fb = safe_fb_url(request.form.get("fb", ""))
+                bio = request.form.get("bio", "").strip()
+                try:
+                    hsc = int(request.form.get("hsc", "0"))
+                except ValueError:
+                    hsc = 0
+
+                if not (name and uni and phone and fb and hsc):
+                    error = "Please fill in all required fields with a valid http(s) Facebook URL."
+                elif count_words(bio) > MAX_BIO_WORDS:
+                    error = f"Bio must be {MAX_BIO_WORDS} words or fewer."
+
+                photo_file = request.files.get("photo")
+                photo_mime = None
+                photo_data = None
+                if not error and photo_file and photo_file.filename:
+                    mime = (photo_file.mimetype or "").lower()
+                    if mime not in ALLOWED_MIMES:
+                        error = "Photo must be JPG, PNG, or WEBP."
+                    else:
+                        photo_data = photo_file.read()
+                        photo_mime = mime
+
+                if not error:
+                    with conn, conn.cursor() as cur:
+                        if photo_data is not None:
+                            cur.execute(
+                                """
+                                UPDATE seniors
+                                SET name=%s, uni=%s, hsc=%s, phone=%s, fb=%s, bio=%s, photo_mime=%s, photo_data=%s
+                                WHERE id=%s
+                                """,
+                                (name, uni, hsc, phone, fb, bio, photo_mime, psycopg2.Binary(photo_data), senior_id),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                UPDATE seniors
+                                SET name=%s, uni=%s, hsc=%s, phone=%s, fb=%s, bio=%s
+                                WHERE id=%s
+                                """,
+                                (name, uni, hsc, phone, fb, bio, senior_id),
+                            )
+                    return redirect(f"/senior/{senior_id}")
     finally:
         conn.close()
-    return redirect(f"/senior/{sid}")
+
+    return render_template_string(EDIT, s=row, error=error)
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
-    if request.method == "GET":
-        return render_template_string(REGISTER, error=None, submitted=False, form={})
+    error = None
+    submitted = False
+    form_data = {}
 
-    f = request.form
-    fb = f.get("fb", "").strip()
-    if not (fb.startswith("https://") or fb.startswith("http://")):
-        return render_template_string(REGISTER, error="Facebook link must start with https://", submitted=False, form=f)
+    if request.method == "POST":
+        form_data = {
+            "name": request.form.get("name", "").strip(),
+            "hsc": request.form.get("hsc", "").strip(),
+            "uni": request.form.get("uni", "").strip(),
+            "phone": request.form.get("phone", "").strip(),
+            "fb": safe_fb_url(request.form.get("fb", "")),
+            "bio": request.form.get("bio", "").strip(),
+        }
+        pin = request.form.get("pin", "")
+        agreed = request.form.get("ok") == "on"
 
-    try:
-        hsc = int(f.get("hsc", ""))
-    except ValueError:
-        return render_template_string(REGISTER, error="HSC year must be a number", submitted=False, form=f)
+        try:
+            hsc = int(form_data["hsc"])
+        except ValueError:
+            hsc = 0
 
-    bio = f.get("bio", "").strip()
-    if count_words(bio) > MAX_BIO_WORDS:
-        return render_template_string(REGISTER, error=f"Bio must be {MAX_BIO_WORDS} words or fewer", submitted=False, form=f)
+        photo_file = request.files.get("photo")
+        photo_mime = None
+        photo_data = None
+        if photo_file and photo_file.filename:
+            mime = (photo_file.mimetype or "").lower()
+            if mime not in ALLOWED_MIMES:
+                error = "Photo must be JPG, PNG, or WEBP."
+            else:
+                photo_data = photo_file.read()
+                photo_mime = mime
 
-    file = request.files.get("photo")
-    photo_mime = None
-    photo_data = None
+        if not error and not (form_data["name"] and form_data["uni"] and form_data["phone"] and form_data["fb"] and hsc):
+            error = "Please complete all required fields and enter a valid http(s) Facebook URL."
+        elif not error and len(pin) < 4:
+            error = "Secret PIN must be at least 4 characters."
+        elif not error and not agreed:
+            error = "Please confirm consent to display your contact details."
+        elif not error and count_words(form_data["bio"]) > MAX_BIO_WORDS:
+            error = f"Bio must be {MAX_BIO_WORDS} words or fewer."
 
-    if file and file.filename:
-        raw = file.read()
-        if len(raw) > 2 * 1024 * 1024:
-            return render_template_string(REGISTER, error="Photo must be 2 MB or smaller", submitted=False, form=f)
-        mime = (file.mimetype or "").lower()
-        if mime not in ALLOWED_MIMES:
-            return render_template_string(REGISTER, error="Only JPG, PNG, or WEBP photos are allowed", submitted=False, form=f)
-        photo_mime = mime
-        photo_data = psycopg2.Binary(raw)
+        if not error:
+            conn = db()
+            try:
+                with conn, conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO seniors (name, uni, hsc, phone, fb, pin_hash, photo_mime, photo_data, status, bio)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
+                        """,
+                        (
+                            form_data["name"],
+                            form_data["uni"],
+                            hsc,
+                            form_data["phone"],
+                            form_data["fb"],
+                            generate_password_hash(pin),
+                            photo_mime,
+                            psycopg2.Binary(photo_data) if photo_data is not None else None,
+                            form_data["bio"],
+                        ),
+                    )
+                submitted = True
+            finally:
+                conn.close()
 
-    conn = db()
-    try:
-        with conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO seniors (name, uni, hsc, phone, fb, pin_hash, photo_mime, photo_data, status, bio)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
-                """,
-                (
-                    f.get("name", "").strip(),
-                    f.get("uni", "").strip(),
-                    hsc,
-                    f.get("phone", "").strip(),
-                    fb,
-                    generate_password_hash(f.get("pin", "")),
-                    photo_mime,
-                    photo_data,
-                    bio,
-                ),
-            )
-    finally:
-        conn.close()
-    return render_template_string(REGISTER, error=None, submitted=True, form={})
+    return render_template_string(REGISTER, error=error, submitted=submitted, form=form_data)
 
 @app.route("/admin", methods=["GET", "POST"])
 def admin():
-    if not session.get("is_admin"):
+    if not is_admin():
+        error = None
         if request.method == "POST":
-            entered = request.form.get("password", "")
-            if ADMIN_PASSWORD != "PUT_YOUR_ADMIN_PASSWORD_HERE" and hmac.compare_digest(entered, ADMIN_PASSWORD):
+            pw = request.form.get("password", "")
+            if ADMIN_PASSWORD != "PUT_YOUR_ADMIN_PASSWORD_HERE" and hmac.compare_digest(pw, ADMIN_PASSWORD):
                 session["is_admin"] = True
                 return redirect("/admin")
-            return render_template_string(ADMIN_LOGIN, error="Wrong admin password")
-        return render_template_string(ADMIN_LOGIN, error=None)
+            error = "Invalid admin password (or ADMIN_PASSWORD is not configured)."
+        return render_template_string(ADMIN_LOGIN, error=error)
 
     today = date.today()
     conn = db()
     try:
-        with conn, conn.cursor() as cur:
+        with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT id, name, uni, hsc, phone, fb, (photo_data IS NOT NULL), COALESCE(bio, '')
@@ -1140,6 +1167,7 @@ def admin():
                 """
             )
             pending = cur.fetchall()
+
             cur.execute(
                 """
                 SELECT id, name, uni, hsc, phone, fb, (photo_data IS NOT NULL), COALESCE(bio, '')
@@ -1150,17 +1178,25 @@ def admin():
             )
             approved = cur.fetchall()
 
-            cur.execute("SELECT views FROM daily_visits WHERE visit_date = %s", (today,))
-            today_row = cur.fetchone()
-            today_views = today_row[0] if today_row else 0
+            cur.execute("SELECT COALESCE(views, 0) FROM daily_visits WHERE visit_date = %s", (today,))
+            row_today = cur.fetchone()
+            today_views = row_today[0] if row_today else 0
 
             cur.execute("SELECT COALESCE(SUM(views), 0) FROM daily_visits")
             total_views = cur.fetchone()[0]
 
-            cur.execute("SELECT visit_date, views FROM daily_visits ORDER BY visit_date DESC LIMIT 7")
+            cur.execute(
+                """
+                SELECT visit_date, views
+                FROM daily_visits
+                ORDER BY visit_date DESC
+                LIMIT 7
+                """
+            )
             recent_visits = cur.fetchall()
     finally:
         conn.close()
+
     return render_template_string(
         ADMIN_PANEL,
         pending=pending,
@@ -1170,38 +1206,38 @@ def admin():
         recent_visits=recent_visits,
     )
 
-@app.route("/admin/approve/<int:sid>", methods=["POST"])
-def admin_approve(sid):
-    if not session.get("is_admin"):
+@app.post("/admin/approve/<int:senior_id>")
+def admin_approve(senior_id: int):
+    if not is_admin():
         abort(403)
     conn = db()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("UPDATE seniors SET status = 'approved' WHERE id = %s", (sid,))
+            cur.execute("UPDATE seniors SET status = 'approved' WHERE id = %s", (senior_id,))
     finally:
         conn.close()
     return redirect("/admin")
 
-@app.route("/admin/reject/<int:sid>", methods=["POST"])
-def admin_reject(sid):
-    if not session.get("is_admin"):
+@app.post("/admin/reject/<int:senior_id>")
+def admin_reject(senior_id: int):
+    if not is_admin():
         abort(403)
     conn = db()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("DELETE FROM seniors WHERE id = %s AND status = 'pending'", (sid,))
+            cur.execute("DELETE FROM seniors WHERE id = %s AND status = 'pending'", (senior_id,))
     finally:
         conn.close()
     return redirect("/admin")
 
-@app.route("/admin/delete/<int:sid>", methods=["POST"])
-def admin_delete(sid):
-    if not session.get("is_admin"):
+@app.post("/admin/delete/<int:senior_id>")
+def admin_delete(senior_id: int):
+    if not is_admin():
         abort(403)
     conn = db()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("DELETE FROM seniors WHERE id = %s", (sid,))
+            cur.execute("DELETE FROM seniors WHERE id = %s", (senior_id,))
     finally:
         conn.close()
     return redirect("/admin")
@@ -1211,10 +1247,5 @@ def admin_logout():
     session.pop("is_admin", None)
     return redirect("/")
 
-@app.errorhandler(413)
-def too_large(e):
-    return render_template_string(REGISTER, error="Photo must be 2 MB or smaller", submitted=False, form={}), 413
-
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
